@@ -20,13 +20,14 @@ class LibrarySnapshotCache:
     def __init__(self):
         self.lock = threading.RLock()
         self.snapshot = {}
+        self.dedup_index = {}
         self.snapshot_at = 0.0
         self.sync_token = ""
 
 
 class Protocol:
     actions = {"prepare_upload", "commit_resource", "confirm_resource", "sync_cloud",
-               "check_cleanup", "create_album", "add_to_album", "pair_apple", "confirm_pair", "prepare_pair_component", "commit_pair_photo", "motion_status", "ensure_album", "account_profile", "plan_live"}
+               "check_cleanup", "create_album", "add_to_album", "pair_apple", "confirm_pair", "prepare_pair_component", "commit_pair_photo", "motion_status", "ensure_album", "account_profile", "plan_live", "reconcile_marks", "claim_hashes"}
 
     def __init__(self, service, snapshot_cache=None):
         self.service = service
@@ -39,6 +40,14 @@ class Protocol:
     @snapshot.setter
     def snapshot(self, value):
         self._cache.snapshot = value
+
+    @property
+    def dedup_index(self):
+        return self._cache.dedup_index
+
+    @dedup_index.setter
+    def dedup_index(self, value):
+        self._cache.dedup_index = value
 
     @property
     def snapshot_at(self):
@@ -65,6 +74,158 @@ class Protocol:
         return {"protocol_version": 2, "native_file_transport": True,
                 "apple_pair": True, "apple_pair_experimental": True, "apple_pair_routes": ["joint", "reconcile"],
                 "motion_mux_version": 1, "cloud_delete": False}
+
+    @staticmethod
+    def sha1_to_dedup_key(sha1_value):
+        raw = bytes(sha1_value) if isinstance(sha1_value, (bytes, bytearray)) else bytes.fromhex(sha1_value)
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    @staticmethod
+    def _build_dedup_index(snapshot):
+        index = {}
+        for media_key, entry in snapshot.items():
+            dedup_key = entry.get("dedup_key") or ""
+            if not dedup_key or dedup_key == media_key:
+                continue
+            if entry.get("trash") not in (0, None):
+                continue
+            existing_key = index.get(dedup_key)
+            if existing_key is None:
+                index[dedup_key] = media_key
+            else:
+                existing = snapshot.get(existing_key, {})
+                if existing.get("original") is not True and entry.get("original") is True:
+                    index[dedup_key] = media_key
+        return index
+
+    @staticmethod
+    def _evaluate_snapshot_entry(entry, expected_size):
+        if entry.get("trash") not in (0, None):
+            return "trashed"
+        if entry.get("original") is not True:
+            return "downgraded"
+        if expected_size is not None and entry.get("size") != expected_size:
+            return "size_mismatch"
+        return "present"
+
+    def _reconcile_marks(self, value):
+        from .exceptions import ProtocolError as Failure
+        marks = value.get("marks")
+        if not isinstance(marks, list):
+            raise Failure("INVALID_RECONCILE_MARKS")
+        parsed = []
+        for mark in marks:
+            if not isinstance(mark, dict):
+                raise Failure("INVALID_RECONCILE_MARKS")
+            mark_id = mark.get("id")
+            if not isinstance(mark_id, str) or not mark_id:
+                raise Failure("INVALID_RECONCILE_MARKS")
+            remote_key = mark.get("remote_key")
+            if remote_key is None:
+                remote_key = ""
+            if not isinstance(remote_key, str):
+                raise Failure("INVALID_RECONCILE_MARKS")
+            paired_video = mark.get("paired_video", False)
+            if type(paired_video) is not bool:
+                raise Failure("INVALID_CHECK_POLICY")
+            has_hash = bool(mark.get("sha1") or mark.get("sha256"))
+            digest = self.digest(mark) if has_hash else None
+            size = mark.get("size")
+            if not has_hash:
+                if type(size) is not int or size <= 0 or not remote_key:
+                    raise Failure("INVALID_DIGEST")
+            video_digest = None
+            if paired_video:
+                video = mark.get("video")
+                if isinstance(video, dict):
+                    video_digest = self.digest(video)
+                elif digest is not None:
+                    video_digest = digest
+                else:
+                    raise Failure("INVALID_DIGEST")
+            parsed.append((mark_id, remote_key, digest, size, paired_video, video_digest))
+
+        # Force full/delta snapshot sync; any failure propagates without verdicts.
+        self.synchronize()
+
+        results = []
+        live = None
+        for mark_id, remote_key, digest, size, paired_video, video_digest in parsed:
+            check_budget()
+            detail = ""
+            resolved_key = ""
+            if remote_key and remote_key in self.snapshot:
+                verdict = self._evaluate_snapshot_entry(self.snapshot[remote_key], size)
+                resolved_key = remote_key
+            else:
+                new_key = ""
+                if digest is not None:
+                    dedup_key = self.sha1_to_dedup_key(digest)
+                    new_key = self.dedup_index.get(dedup_key, "")
+                    if not new_key:
+                        new_key = self.api.find_remote_media_by_hash(digest) or ""
+                if new_key:
+                    entry = self.snapshot.get(new_key)
+                    if entry is not None:
+                        entry_verdict = self._evaluate_snapshot_entry(entry, size)
+                        verdict = "present_new_key" if entry_verdict == "present" else entry_verdict
+                    else:
+                        verdict = "present_new_key"
+                    resolved_key = new_key
+                else:
+                    verdict = "missing"
+                    resolved_key = ""
+
+            if paired_video and verdict not in ("missing", "trashed"):
+                if live is None:
+                    from .live import LiveProtocol
+                    live = LiveProtocol(self)
+                m_key = live.motion_key(video_digest)
+                if not m_key:
+                    verdict = "missing"
+                    detail = "motion_missing"
+                    resolved_key = ""
+                else:
+                    m_entry = self.snapshot.get(m_key)
+                    if m_entry is not None:
+                        if m_entry.get("motion_trash", m_entry.get("trash")) not in (0, None):
+                            verdict = "trashed"
+                            detail = "motion_trashed"
+                            resolved_key = m_key
+                        elif m_entry.get("motion") is False:
+                            verdict = "missing"
+                            detail = "motion_missing"
+                            resolved_key = ""
+
+            item_result = {"id": mark_id, "verdict": verdict, "remote_key": resolved_key}
+            if detail:
+                item_result["detail"] = detail
+            results.append(item_result)
+
+        return {"results": results, "snapshot_count": len(self.snapshot), "dedup_count": len(self.dedup_index)}
+
+    def _claim_hashes(self, value):
+        from .exceptions import ProtocolError as Failure
+        items = value.get("hashes")
+        if not isinstance(items, list):
+            raise Failure("INVALID_CLAIM_HASHES")
+        refresh = value.get("refresh", False)
+        if type(refresh) is not bool:
+            raise Failure("INVALID_CHECK_POLICY")
+        if refresh or self.snapshot_at == 0:
+            self.synchronize()
+        results = []
+        for item in items:
+            if not isinstance(item, dict):
+                raise Failure("INVALID_CLAIM_HASHES")
+            item_id = item.get("id")
+            sha1 = item.get("sha1", "")
+            if not isinstance(item_id, str) or not item_id or not isinstance(sha1, str) or not re.fullmatch(r"[0-9a-f]{40}", sha1):
+                raise Failure("INVALID_DIGEST")
+            dedup_key = self.sha1_to_dedup_key(sha1)
+            remote_key = self.dedup_index.get(dedup_key, "")
+            results.append({"id": item_id, "claimed": bool(remote_key), "remote_key": remote_key})
+        return {"results": results, "snapshot_count": len(self.snapshot), "dedup_count": len(self.dedup_index)}
 
     def digest(self, value):
         # Native hashing is repeated before commit. Boundary rejects malformed digests.
@@ -167,7 +328,11 @@ class Protocol:
             return {}
         if action == "sync_cloud":
             self.synchronize()
-            return {"count": len(self.snapshot), "complete": True}
+            return {"count": len(self.snapshot), "complete": True, "dedup_count": len(self.dedup_index)}
+        if action == "reconcile_marks":
+            return self._reconcile_marks(value)
+        if action == "claim_hashes":
+            return self._claim_hashes(value)
         if action == "motion_status":
             keys = value.get("keys", [])
             if not isinstance(keys, list) or not keys or not all(isinstance(key, str) and key for key in keys):
@@ -254,7 +419,8 @@ class Protocol:
                                 # Keep cleanup's stronger explicit-marker evidence separate.
                                 "motion_trash": 0 if marker is None or empty else (trash if type(trash) is int else None),
                                 "original": item.is_original_quality if _get_nested(details, "35", "3") is not None else None,
-                                "trash": 0 if trash is None and empty else trash}
+                                "trash": 0 if trash is None and empty else trash,
+                                "dedup_key": item.dedup_key if item.dedup_key != item.media_key else ""}
                         except (TypeError, ValueError, KeyError, RuntimeError):
                             continue
                     for key in deleted:
@@ -262,15 +428,16 @@ class Protocol:
                     if not resume:
                         break
                     if resume in seen:
-                        self.snapshot, self.snapshot_at, self.sync_token = {}, 0, ""
+                        self.snapshot, self.dedup_index, self.snapshot_at, self.sync_token = {}, {}, 0, ""
                         raise Failure("SYNC_CYCLE")
                     seen.add(resume)
                     response = self.api.get_library_page(resume, page_token) if ready else self.api.get_library_page_init(resume)
                 if not token:
-                    self.snapshot, self.snapshot_at, self.sync_token = {}, 0, ""
+                    self.snapshot, self.dedup_index, self.snapshot_at, self.sync_token = {}, {}, 0, ""
                     raise Failure("SYNC_TOKEN_MISSING")
                 if not more:
                     self.snapshot, self.snapshot_at = values, time.monotonic()
+                    self.dedup_index = self._build_dedup_index(values)
                     self.sync_token = token
                     return
                 ready = True
