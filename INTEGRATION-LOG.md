@@ -1,5 +1,13 @@
 # gpmc 整合与完成记录
 
+## 2026-11-18：逐文件实况照片自动规划
+
+新增 `live_plan`：根据已验证的封装、内容标识或 Photos 资源关系，选择原文件上传或原始资源配对。普通文件、缺失/冲突配对和疑似损坏封装均保留原文件；警告不会被解释为完整动态确认。自动模式不调用转换，也不在网络失败后更换文件格式。源清单、版本和摘要可由原生任务持久化。
+
+Android 的自动联合/分步路径在首次提交前写入绑定两个源摘要的检查点。重试不随云端可见性变化而改路；iOS 继续采用已有的 LivePairRecord 路径检查点。没有修改 wire 字段。
+
+验证：11 个新增离线用例覆盖混合资料库、迁移的 Apple 标识、Photos 系统关系、多版本隔离、缺失/歧义、名称/时间不能建立配对、计划稳定性及提交路径冻结。完整显式离线套件 49 项通过；未执行真实云端写入。
+
 ## 2026-11-12：任务 GPMC-001 — 三端核心整合与依赖切换
 
 状态：核心整合与三端源码切换已完成，本地验证已通过；根据后续指令进入提交、审核与 CI 验证阶段。未发布客户端或上传 PyPI。
@@ -110,3 +118,10 @@ UI、相册系统接口、原生后台传输、任务数据库、账户生命周
 | iOS 模拟器 | 上轮 [43222248911](https://github.com/Cc-Cece/PicHarbor-iOS/actions/runs/43222248911) 失败并超时，日志用于定位 Vision、输入焦点及授权 UI 问题；修复后的完整 [43226154508](https://github.com/Cc-Cece/PicHarbor-iOS/actions/runs/43226154508) 收尾时运行中，尚不宣称通过 |
 
 仍不属于本次已完成验收：真实 Google 账户操作、真实手机后台恢复及云端 Live Photo 表现。没有卸载用户应用或清除用户数据。
+
+
+## 2026-11-18: durable mobile album organization and optional account avatars
+
+Added account-scoped album assignment journal with persisted pre-submit fences, remote catalog reconciliation, legacy mapping adoption and ambiguous-title rejection. Shared optional profile/avatar fetching uses the configured proxy and bounded HTTPS requests; image requests use a separate session without bearer headers. Native clients own image validation, storage and UI. No wire payload or cloud deletion changes.
+
+Validation: 37 offline checks passed, including 9 new tests for concurrent/repeated album assignment, account isolation, lost create responses, pending-create fences, profile proxy routing, image identity isolation and bounded data. No live cloud writes were used. Simultaneous creation on different devices cannot be made globally atomic by the provider API.
