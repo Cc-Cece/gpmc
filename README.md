@@ -1,5 +1,7 @@
 # GPMC
 
+English | [简体中文](README.zh-CN.md)
+
 Google Photos Mobile Client based on the reverse-engineered mobile API. "Mobile" refers to the API it uses, not the platforms it runs on—GPMC is a cross-platform Python library and CLI.
 
 This repository is the PicHarbor fork of [xob0t/gpmc](https://github.com/xob0t/gpmc). The upload core and CLI stay compatible with upstream; on top of it, this fork carries the shared Google Photos protocol layer used by [PicHarbor](https://github.com/Cc-Cece/PicHarbor) on desktop, iOS and Android. See [maintenance](docs/MAINTENANCE.md) and the [integration record](INTEGRATION-LOG.md) for how the clients consume locked snapshots of this code.
